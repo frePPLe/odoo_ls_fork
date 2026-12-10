@@ -1579,8 +1579,33 @@ class exporter(object):
                 "scrap_rate",
             ],
         ):
-            # Determine the location
-            location = self.mfg_location
+            # Determine the locations where this BOM will be produced
+            bom = self.generator.getData("mrp.bom", ids=[i["id"]], object=True)[0]
+            product = bom.product_id or bom.product_tmpl_id.product_variant_ids[:1]
+            routes = product.route_ids | product.categ_id.total_route_ids
+
+            rules = self.generator.getData(
+                "stock.rule",
+                search=[
+                    ("action", "=", "manufacture"),
+                    ("route_id", "in", routes.ids),
+                ],
+                object=True,
+            )
+
+            if bom.picking_type_id:
+                rules = rules.filtered(
+                    lambda r: r.picking_type_id == bom.picking_type_id
+                )
+
+            warehouses_obj = rules.mapped(
+                lambda r: r.warehouse_id or r.picking_type_id.warehouse_id
+            )
+
+            warehouses = [self.warehouses[w.id] for w in warehouses_obj]
+
+            if not warehouses:
+                continue
 
             product_template = self.product_templates.get(i["product_tmpl_id"][0], None)
             if not product_template:
@@ -1610,82 +1635,289 @@ class exporter(object):
                     logger.warning("Skipping %s" % i["product_tmpl_id"][0])
                     continue
 
-                for subcontractor in subcontractors:
-                    # Build operation. The operation can either be a summary operation or a detailed
-                    # routing.
-                    operation = "%s %d @ %s%s %d" % (
-                        product_buf["code"] or product_buf["name"],
-                        product_id,
-                        subcontractor.get("name", location),
-                        (
-                            (" from %s" % subcontractor["date_start"])
-                            if subcontractor.get("date_start", None)
-                            else ""
-                        ),
-                        i["id"],
-                    )
-                    if self.has_length_limits and len(operation) > 300:
-                        suffix = " @ %s %d" % (
+                for location in warehouses:
+                    for subcontractor in subcontractors:
+                        # Build operation. The operation can either be a summary operation or a detailed
+                        # routing.
+                        operation = "%s %d @ %s%s %d" % (
+                            product_buf["code"] or product_buf["name"],
+                            product_id,
                             subcontractor.get("name", location),
+                            (
+                                (" from %s" % subcontractor["date_start"])
+                                if subcontractor.get("date_start", None)
+                                else ""
+                            ),
                             i["id"],
                         )
-                        operation = "%s%s" % (
-                            product_buf["name"][: 300 - len(suffix)],
-                            suffix,
-                        )
-                    if (
-                        not self.manage_work_orders
-                        or subcontractor
-                        or not mrp_routing_workcenters.get(i["id"], [])
-                    ):
-                        #
-                        # CASE 1: A single operation used for the BOM
-                        # All routing steps are collapsed in a single operation.
-                        #
-                        if subcontractor:
-                            yield '<operation name=%s %ssize_multiple="1" category="subcontractor" subcategory=%s duration="P%dD" posttime="P%dD" xsi:type="operation_fixed_time" priority="%s" size_minimum="%s"%s%s>\n' "<item name=%s/><location name=%s/>\n" % (
-                                quoteattr(operation),
-                                (
-                                    ("description=%s " % quoteattr(i["code"]))
-                                    if i["code"]
-                                    else ""
-                                ),
-                                quoteattr(subcontractor["name"]),
-                                subcontractor.get("delay", 0),
-                                self.po_lead,
-                                subcontractor.get("priority", 1) + 50,
-                                subcontractor.get("size_minimum", 0),
-                                (
-                                    ' effective_start="%sT00:00:00"'
-                                    % subcontractor["date_start"].strftime("%Y-%m-%d")
-                                    if subcontractor.get("date_start", None)
-                                    else ""
-                                ),
-                                (
-                                    ' effective_end="%sT00:00:00"'
-                                    % subcontractor["date_end"].strftime("%Y-%m-%d")
-                                    if subcontractor.get("date_end", None)
-                                    else ""
-                                ),
-                                quoteattr(product_buf["name"]),
-                                quoteattr(location),
+                        if self.has_length_limits and len(operation) > 300:
+                            suffix = " @ %s %d" % (
+                                subcontractor.get("name", location),
+                                i["id"],
                             )
-                        else:
-                            duration = (i["produce_delay"] or 0) + (
-                                i["days_to_prepare_mo"] or 0
+                            operation = "%s%s" % (
+                                product_buf["name"][: 300 - len(suffix)],
+                                suffix,
                             )
+                        if (
+                            not self.manage_work_orders
+                            or subcontractor
+                            or not mrp_routing_workcenters.get(i["id"], [])
+                        ):
+                            #
+                            # CASE 1: A single operation used for the BOM
+                            # All routing steps are collapsed in a single operation.
+                            #
+                            if subcontractor:
+                                yield '<operation name=%s %ssize_multiple="1" category="subcontractor" subcategory=%s duration="P%dD" posttime="P%dD" xsi:type="operation_fixed_time" priority="%s" size_minimum="%s"%s%s>\n' "<item name=%s/><location name=%s/>\n" % (
+                                    quoteattr(operation),
+                                    (
+                                        ("description=%s " % quoteattr(i["code"]))
+                                        if i["code"]
+                                        else ""
+                                    ),
+                                    quoteattr(subcontractor["name"]),
+                                    subcontractor.get("delay", 0),
+                                    self.po_lead,
+                                    subcontractor.get("priority", 1) + 50,
+                                    subcontractor.get("size_minimum", 0),
+                                    (
+                                        ' effective_start="%sT00:00:00"'
+                                        % subcontractor["date_start"].strftime(
+                                            "%Y-%m-%d"
+                                        )
+                                        if subcontractor.get("date_start", None)
+                                        else ""
+                                    ),
+                                    (
+                                        ' effective_end="%sT00:00:00"'
+                                        % subcontractor["date_end"].strftime("%Y-%m-%d")
+                                        if subcontractor.get("date_end", None)
+                                        else ""
+                                    ),
+                                    quoteattr(product_buf["name"]),
+                                    quoteattr(location),
+                                )
+                            else:
+                                duration = (i["produce_delay"] or 0) + (
+                                    i["days_to_prepare_mo"] or 0
+                                )
 
-                            yield '<operation name=%s %ssize_multiple="1" duration="%s" posttime="P%dD" priority="%s" category=%s xsi:type="operation_fixed_time">\n' "<item name=%s/><location name=%s/>\n" % (
+                                yield '<operation name=%s %ssize_multiple="1" duration="%s" posttime="P%dD" priority="%s" category=%s xsi:type="operation_fixed_time">\n' "<item name=%s/><location name=%s/>\n" % (
+                                    quoteattr(operation),
+                                    (
+                                        ("description=%s " % quoteattr(i["code"]))
+                                        if i["code"]
+                                        else ""
+                                    ),
+                                    (
+                                        self.convert_float_time(duration)
+                                        if duration and duration > 0
+                                        else "P0D"
+                                    ),
+                                    self.manufacturing_lead,
+                                    100 + (i["sequence"] or 1),
+                                    quoteattr(i["type"] or ""),
+                                    quoteattr(product_buf["name"]),
+                                    quoteattr(location),
+                                )
+
+                            # Handle multiple quantity of a bom (frepple custom extra field)
+                            if i.get("product_qty_multiple", 0) > 0:
+                                multipleQty = self.convert_qty_uom(
+                                    i["product_qty_multiple"],
+                                    i["product_uom_id"],
+                                    i["product_tmpl_id"][0],
+                                )
+                                if multipleQty > 0:
+                                    yield "<size_multiple>%s</size_multiple>\n" % multipleQty
+
+                            # Handle produced quantity of a bom
+                            producedQty = self.convert_qty_uom(
+                                i["product_qty"],
+                                i["product_uom_id"],
+                                i["product_tmpl_id"][0],
+                            )
+                            if not producedQty:
+                                producedQty = 1
+                            if producedQty != 1 and not subcontractor:
+                                yield "<size_minimum>%s</size_minimum>\n" % producedQty
+                            yield "<flows>\n"
+
+                            # We need a producing flow if there is a scrap rate
+                            if i["scrap_rate"] and 0.0 < i["scrap_rate"] < 1.0:
+                                yield '<flow xsi:type="flow_end" quantity="%f"><item name=%s/></flow>\n' % (
+                                    1 - i["scrap_rate"],
+                                    quoteattr(product_buf["name"]),
+                                )
+
+                            # Build consuming flows.
+                            # If the same component is consumed multiple times in the same BOM
+                            # we sum up all quantities in a single flow. We assume all of them
+                            # have the same effectivity.
+                            fl = {}
+                            for j in self.generator.getData(
+                                "mrp.bom.line",
+                                ids=i["bom_line_ids"],
+                                fields=[
+                                    "product_qty",
+                                    "product_uom_id",
+                                    "product_id",
+                                    "operation_id",
+                                    "bom_product_template_attribute_value_ids",
+                                ],
+                            ):
+                                # check if this BOM line applies to this variant
+                                if len(
+                                    j["bom_product_template_attribute_value_ids"]
+                                ) > 0 and not all(
+                                    elem
+                                    in j["bom_product_template_attribute_value_ids"]
+                                    for elem in product_buf[
+                                        "product_template_attribute_value_ids"
+                                    ]
+                                ):
+                                    continue
+                                product = self.product_product.get(
+                                    j["product_id"][0], None
+                                )
+                                if not product:
+                                    continue
+                                if j["product_id"][0] in fl:
+                                    fl[j["product_id"][0]].append(j)
+                                else:
+                                    fl[j["product_id"][0]] = [j]
+                            for j in fl:
+                                product = self.product_product[j]
+                                qty = sum(
+                                    self.convert_qty_uom(
+                                        k["product_qty"],
+                                        k["product_uom_id"],
+                                        self.product_product[k["product_id"][0]][
+                                            "template"
+                                        ],
+                                    )
+                                    for k in fl[j]
+                                )
+                                if qty > 0:
+                                    yield '<flow xsi:type="flow_start" quantity="-%f"><item name=%s/></flow>\n' % (
+                                        qty / producedQty,
+                                        quoteattr(product["name"]),
+                                    )
+
+                            # Build byproduct flows
+                            if i.get("sub_products", None):
+                                for j in self.generator.getData(
+                                    "mrp.subproduct",
+                                    ids=i["sub_products"],
+                                    fields=[
+                                        "product_id",
+                                        "product_qty",
+                                        "product_uom",
+                                        "subproduct_type",
+                                    ],
+                                ):
+                                    product = self.product_product.get(
+                                        j["product_id"][0], None
+                                    )
+                                    if not product:
+                                        continue
+                                    yield '<flow xsi:type="%s" quantity="%f"><item name=%s/></flow>\n' % (
+                                        (
+                                            "flow_fixed_end"
+                                            if j["subproduct_type"] == "fixed"
+                                            else "flow_end"
+                                        ),
+                                        self.convert_qty_uom(
+                                            j["product_qty"],
+                                            j["product_uom"],
+                                            j["product_id"][0],
+                                        )
+                                        / producedQty,
+                                        quoteattr(product["name"]),
+                                    )
+                            yield "</flows>\n"
+
+                            # Create loads
+                            if i["id"] and not subcontractor:
+                                exists = False
+                                for j in mrp_routing_workcenters.get(i["id"], []):
+                                    if (
+                                        not j["workcenter_id"]
+                                        or j["workcenter_id"][0]
+                                        not in self.map_workcenters
+                                    ):
+                                        continue
+                                    if not exists:
+                                        exists = True
+                                        yield "<loads>\n"
+                                    yield '<load quantity="%f" search=%s><resource name=%s/>%s</load>\n' % (
+                                        j["time_cycle"],
+                                        quoteattr(j["search_mode"]),
+                                        quoteattr(
+                                            self.map_workcenters[j["workcenter_id"][0]][
+                                                "name"
+                                            ]
+                                        ),
+                                        (
+                                            (
+                                                "<skill name=%s/>"
+                                                % quoteattr(j["skill"][1])
+                                            )
+                                            if j["skill"]
+                                            else ""
+                                        ),
+                                    )
+                                    # create a load for secondary workcenters
+                                    # prepare the secondary workcenter xml string upfront
+                                    secondary_workcenter_str = ""
+                                    for sw_id in j["secondary_workcenter"]:
+                                        secondary_workcenter = mrp_secondary_workcenter[
+                                            sw_id
+                                        ]
+                                        yield '<load quantity="%f" search=%s><resource name=%s/>%s</load>' % (
+                                            (
+                                                1
+                                                if not secondary_workcenter["duration"]
+                                                or j["time_cycle"] == 0
+                                                else secondary_workcenter["duration"]
+                                                / j["time_cycle"]
+                                            ),
+                                            quoteattr(
+                                                secondary_workcenter["search_mode"]
+                                            ),
+                                            quoteattr(
+                                                self.map_workcenters[
+                                                    secondary_workcenter[
+                                                        "workcenter_id"
+                                                    ][0]
+                                                ]["name"]
+                                            ),
+                                            (
+                                                (
+                                                    "<skill name=%s/>"
+                                                    % quoteattr(
+                                                        secondary_workcenter["skill"][1]
+                                                    )
+                                                )
+                                                if secondary_workcenter["skill"]
+                                                else ""
+                                            ),
+                                        )
+
+                                if exists:
+                                    yield "</loads>\n"
+                        else:
+                            #
+                            # CASE 2: A routing operation is created with a suboperation for each
+                            # routing step.
+                            #
+                            yield '<operation name=%s %ssize_multiple="1" posttime="P%dD" priority="%s" category=%s xsi:type="operation_routing"><item name=%s/><location name=%s/>\n' % (
                                 quoteattr(operation),
                                 (
                                     ("description=%s " % quoteattr(i["code"]))
                                     if i["code"]
                                     else ""
-                                ),
-                                (
-                                    self.convert_float_time(duration)
-                                    if duration and duration > 0
-                                    else "P0D"
                                 ),
                                 self.manufacturing_lead,
                                 100 + (i["sequence"] or 1),
@@ -1694,431 +1926,262 @@ class exporter(object):
                                 quoteattr(location),
                             )
 
-                        # Handle multiple quantity of a bom (frepple custom extra field)
-                        if i.get("product_qty_multiple", 0) > 0:
-                            multipleQty = self.convert_qty_uom(
-                                i["product_qty_multiple"],
-                                i["product_uom_id"],
-                                i["product_tmpl_id"][0],
-                            )
-                            if multipleQty > 0:
-                                yield "<size_multiple>%s</size_multiple>\n" % multipleQty
-
-                        # Handle produced quantity of a bom
-                        producedQty = self.convert_qty_uom(
-                            i["product_qty"],
-                            i["product_uom_id"],
-                            i["product_tmpl_id"][0],
-                        )
-                        if not producedQty:
-                            producedQty = 1
-                        if producedQty != 1 and not subcontractor:
-                            yield "<size_minimum>%s</size_minimum>\n" % producedQty
-                        yield "<flows>\n"
-
-                        # We need a producing flow if there is a scrap rate
-                        if i["scrap_rate"] and 0.0 < i["scrap_rate"] < 1.0:
-                            yield '<flow xsi:type="flow_end" quantity="%f"><item name=%s/></flow>\n' % (
-                                1 - i["scrap_rate"],
-                                quoteattr(product_buf["name"]),
-                            )
-
-                        # Build consuming flows.
-                        # If the same component is consumed multiple times in the same BOM
-                        # we sum up all quantities in a single flow. We assume all of them
-                        # have the same effectivity.
-                        fl = {}
-                        for j in self.generator.getData(
-                            "mrp.bom.line",
-                            ids=i["bom_line_ids"],
-                            fields=[
-                                "product_qty",
-                                "product_uom_id",
-                                "product_id",
-                                "operation_id",
-                                "bom_product_template_attribute_value_ids",
-                            ],
-                        ):
-                            # check if this BOM line applies to this variant
-                            if len(
-                                j["bom_product_template_attribute_value_ids"]
-                            ) > 0 and not all(
-                                elem in j["bom_product_template_attribute_value_ids"]
-                                for elem in product_buf[
-                                    "product_template_attribute_value_ids"
-                                ]
-                            ):
-                                continue
-                            product = self.product_product.get(j["product_id"][0], None)
-                            if not product:
-                                continue
-                            if j["product_id"][0] in fl:
-                                fl[j["product_id"][0]].append(j)
-                            else:
-                                fl[j["product_id"][0]] = [j]
-                        for j in fl:
-                            product = self.product_product[j]
-                            qty = sum(
-                                self.convert_qty_uom(
-                                    k["product_qty"],
-                                    k["product_uom_id"],
-                                    self.product_product[k["product_id"][0]][
-                                        "template"
-                                    ],
+                            # Handle multiple quantity of a bom (frepple custom extra field)
+                            if i.get("product_qty_multiple", 0) > 0:
+                                multipleQty = self.convert_qty_uom(
+                                    i["product_qty_multiple"],
+                                    i["product_uom_id"],
+                                    i["product_tmpl_id"][0],
                                 )
-                                for k in fl[j]
-                            )
-                            if qty > 0:
-                                yield '<flow xsi:type="flow_start" quantity="-%f"><item name=%s/></flow>\n' % (
-                                    qty / producedQty,
-                                    quoteattr(product["name"]),
-                                )
+                                if multipleQty > 0:
+                                    yield "<size_multiple>%s</size_multiple>\n" % multipleQty
 
-                        # Build byproduct flows
-                        if i.get("sub_products", None):
+                            # Handle produced quantity of a bom
+                            producedQty = (
+                                i["product_qty"]
+                                * getattr(i, "product_efficiency", 1.0)
+                                * uom_factor
+                            )
+                            if not producedQty:
+                                producedQty = 1
+                            if producedQty != 1:
+                                yield "<size_minimum>%s</size_minimum>\n" % producedQty
+
+                            yield "<suboperations>"
+
+                            fl = {}
                             for j in self.generator.getData(
-                                "mrp.subproduct",
-                                ids=i["sub_products"],
+                                "mrp.bom.line",
+                                ids=i["bom_line_ids"],
                                 fields=[
-                                    "product_id",
                                     "product_qty",
-                                    "product_uom",
-                                    "subproduct_type",
+                                    "product_uom_id",
+                                    "product_id",
+                                    "operation_id",
+                                    "bom_product_template_attribute_value_ids",
                                 ],
                             ):
+                                # check if this BOM line applies to this variant
+                                if len(
+                                    j["bom_product_template_attribute_value_ids"]
+                                ) > 0 and not all(
+                                    elem
+                                    in product_buf[
+                                        "product_template_attribute_value_ids"
+                                    ]
+                                    for elem in j[
+                                        "bom_product_template_attribute_value_ids"
+                                    ]
+                                ):
+                                    continue
                                 product = self.product_product.get(
                                     j["product_id"][0], None
                                 )
                                 if not product:
                                     continue
-                                yield '<flow xsi:type="%s" quantity="%f"><item name=%s/></flow>\n' % (
-                                    (
-                                        "flow_fixed_end"
-                                        if j["subproduct_type"] == "fixed"
-                                        else "flow_end"
-                                    ),
-                                    self.convert_qty_uom(
-                                        j["product_qty"],
-                                        j["product_uom"],
-                                        j["product_id"][0],
-                                    )
-                                    / producedQty,
-                                    quoteattr(product["name"]),
+                                qty = self.convert_qty_uom(
+                                    j["product_qty"],
+                                    j["product_uom_id"],
+                                    self.product_product[j["product_id"][0]][
+                                        "template"
+                                    ],
                                 )
-                        yield "</flows>\n"
-
-                        # Create loads
-                        if i["id"] and not subcontractor:
-                            exists = False
-                            for j in mrp_routing_workcenters.get(i["id"], []):
                                 if (
-                                    not j["workcenter_id"]
-                                    or j["workcenter_id"][0] not in self.map_workcenters
+                                    j["product_id"][0],
+                                    j["operation_id"][0] if j["operation_id"] else None,
+                                ) in fl:
+                                    # If the same component is consumed multiple times in the same BOM step
+                                    # we sum up all quantities in a single flow. We assume all of them
+                                    # have the same effectivity.
+                                    fl[
+                                        (
+                                            j["product_id"][0],
+                                            (
+                                                j["operation_id"][0]
+                                                if j["operation_id"]
+                                                else None
+                                            ),
+                                        )
+                                    ]["qty"] += qty
+                                else:
+                                    j["qty"] = qty
+                                    fl[
+                                        (
+                                            j["product_id"][0],
+                                            (
+                                                j["operation_id"][0]
+                                                if j["operation_id"]
+                                                else None
+                                            ),
+                                        )
+                                    ] = j
+
+                            steplist = mrp_routing_workcenters[i["id"]]
+                            counter = 0
+                            for step in steplist:
+                                counter = counter + 1
+                                suboperation = step["name"]
+                                workcenter_qty = max(
+                                    step["workcenter_quantity"] or 0, 1
+                                )
+                                name = "%s - %s - %s" % (
+                                    operation,
+                                    suboperation,
+                                    step["id"],
+                                )
+                                if self.has_length_limits and len(name) > 300:
+                                    suffix = " - %s - %s" % (
+                                        suboperation,
+                                        step["id"],
+                                    )
+                                    name = "%s%s" % (
+                                        operation[: 300 - len(suffix)],
+                                        suffix,
+                                    )
+                                if (
+                                    not step["workcenter_id"]
+                                    or step["workcenter_id"][0]
+                                    not in self.map_workcenters
                                 ):
                                     continue
-                                if not exists:
-                                    exists = True
-                                    yield "<loads>\n"
-                                yield '<load quantity="%f" search=%s><resource name=%s/>%s</load>\n' % (
-                                    j["time_cycle"],
-                                    quoteattr(j["search_mode"]),
+
+                                # prepare the secondary workcenter xml string upfront
+                                secondary_workcenter_str = ""
+                                for sw_id in step["secondary_workcenter"]:
+                                    secondary_workcenter = mrp_secondary_workcenter[
+                                        sw_id
+                                    ]
+                                    if (
+                                        secondary_workcenter["workcenter_id"][0]
+                                        not in self.map_workcenters
+                                    ):
+                                        continue
+                                    secondary_workcenter_str += (
+                                        '<load quantity="%f" search=%s><resource name=%s/>%s</load>'
+                                        % (
+                                            (
+                                                1
+                                                if not secondary_workcenter["duration"]
+                                                or step["time_cycle"] == 0
+                                                else secondary_workcenter["duration"]
+                                                / step["time_cycle"]
+                                            ),
+                                            quoteattr(
+                                                secondary_workcenter["search_mode"]
+                                            ),
+                                            quoteattr(
+                                                self.map_workcenters[
+                                                    secondary_workcenter[
+                                                        "workcenter_id"
+                                                    ][0]
+                                                ]["name"]
+                                            ),
+                                            (
+                                                (
+                                                    "<skill name=%s/>"
+                                                    % quoteattr(
+                                                        secondary_workcenter["skill"][1]
+                                                    )
+                                                )
+                                                if secondary_workcenter["skill"]
+                                                else ""
+                                            ),
+                                        )
+                                    )
+
+                                # Pick up the post operation time from the operation or the work center
+                                post_operation_time = step.get(
+                                    "post_operation_time", None
+                                )
+                                if not post_operation_time:
+                                    post_operation_time = self.map_workcenters[
+                                        step["workcenter_id"][0]
+                                    ].get("post_operation_time", 0)
+
+                                yield "<suboperation>" '<operation name=%s %spriority="%s" duration_per="%s" category=%s posttime="%s" xsi:type="operation_time_per">\n' "<location name=%s/>\n" '<loads><load quantity="%f" search=%s><resource name=%s/>%s</load>%s</loads>\n' % (
+                                    quoteattr(name),
+                                    (
+                                        ("description=%s " % quoteattr(i["code"]))
+                                        if i["code"]
+                                        else ""
+                                    ),
+                                    counter * 10,
+                                    (
+                                        self.convert_float_time(
+                                            step["time_cycle"] / workcenter_qty / 1440.0
+                                        )
+                                        if step["time_cycle"] and step["time_cycle"] > 0
+                                        else "P0D"
+                                    ),
+                                    quoteattr(i["type"] or ""),
+                                    (
+                                        self.convert_float_time(
+                                            post_operation_time, "hours"
+                                        )
+                                        if post_operation_time
+                                        and post_operation_time > 0
+                                        else "P0D"
+                                    ),
+                                    quoteattr(location),
+                                    workcenter_qty,
+                                    quoteattr(step["search_mode"]),
                                     quoteattr(
-                                        self.map_workcenters[j["workcenter_id"][0]][
+                                        self.map_workcenters[step["workcenter_id"][0]][
                                             "name"
                                         ]
                                     ),
                                     (
-                                        ("<skill name=%s/>" % quoteattr(j["skill"][1]))
-                                        if j["skill"]
+                                        (
+                                            "<skill name=%s/>"
+                                            % quoteattr(step["skill"][1])
+                                        )
+                                        if step["skill"]
                                         else ""
                                     ),
+                                    secondary_workcenter_str,
                                 )
-                                # create a load for secondary workcenters
-                                # prepare the secondary workcenter xml string upfront
-                                secondary_workcenter_str = ""
-                                for sw_id in j["secondary_workcenter"]:
-                                    secondary_workcenter = mrp_secondary_workcenter[
-                                        sw_id
-                                    ]
-                                    yield '<load quantity="%f" search=%s><resource name=%s/>%s</load>' % (
-                                        (
-                                            1
-                                            if not secondary_workcenter["duration"]
-                                            or j["time_cycle"] == 0
-                                            else secondary_workcenter["duration"]
-                                            / j["time_cycle"]
-                                        ),
-                                        quoteattr(secondary_workcenter["search_mode"]),
-                                        quoteattr(
-                                            self.map_workcenters[
-                                                secondary_workcenter["workcenter_id"][0]
-                                            ]["name"]
-                                        ),
-                                        (
-                                            (
-                                                "<skill name=%s/>"
-                                                % quoteattr(
-                                                    secondary_workcenter["skill"][1]
-                                                )
-                                            )
-                                            if secondary_workcenter["skill"]
-                                            else ""
-                                        ),
-                                    )
+                                first_flow = True
 
-                            if exists:
-                                yield "</loads>\n"
-                    else:
-                        #
-                        # CASE 2: A routing operation is created with a suboperation for each
-                        # routing step.
-                        #
-                        yield '<operation name=%s %ssize_multiple="1" posttime="P%dD" priority="%s" category=%s xsi:type="operation_routing"><item name=%s/><location name=%s/>\n' % (
-                            quoteattr(operation),
-                            (
-                                ("description=%s " % quoteattr(i["code"]))
-                                if i["code"]
-                                else ""
-                            ),
-                            self.manufacturing_lead,
-                            100 + (i["sequence"] or 1),
-                            quoteattr(i["type"] or ""),
-                            quoteattr(product_buf["name"]),
-                            quoteattr(location),
-                        )
-
-                        # Handle multiple quantity of a bom (frepple custom extra field)
-                        if i.get("product_qty_multiple", 0) > 0:
-                            multipleQty = self.convert_qty_uom(
-                                i["product_qty_multiple"],
-                                i["product_uom_id"],
-                                i["product_tmpl_id"][0],
-                            )
-                            if multipleQty > 0:
-                                yield "<size_multiple>%s</size_multiple>\n" % multipleQty
-
-                        # Handle produced quantity of a bom
-                        producedQty = (
-                            i["product_qty"]
-                            * getattr(i, "product_efficiency", 1.0)
-                            * uom_factor
-                        )
-                        if not producedQty:
-                            producedQty = 1
-                        if producedQty != 1:
-                            yield "<size_minimum>%s</size_minimum>\n" % producedQty
-
-                        yield "<suboperations>"
-
-                        fl = {}
-                        for j in self.generator.getData(
-                            "mrp.bom.line",
-                            ids=i["bom_line_ids"],
-                            fields=[
-                                "product_qty",
-                                "product_uom_id",
-                                "product_id",
-                                "operation_id",
-                                "bom_product_template_attribute_value_ids",
-                            ],
-                        ):
-                            # check if this BOM line applies to this variant
-                            if len(
-                                j["bom_product_template_attribute_value_ids"]
-                            ) > 0 and not all(
-                                elem
-                                in product_buf["product_template_attribute_value_ids"]
-                                for elem in j[
-                                    "bom_product_template_attribute_value_ids"
-                                ]
-                            ):
-                                continue
-                            product = self.product_product.get(j["product_id"][0], None)
-                            if not product:
-                                continue
-                            qty = self.convert_qty_uom(
-                                j["product_qty"],
-                                j["product_uom_id"],
-                                self.product_product[j["product_id"][0]]["template"],
-                            )
-                            if (
-                                j["product_id"][0],
-                                j["operation_id"][0] if j["operation_id"] else None,
-                            ) in fl:
-                                # If the same component is consumed multiple times in the same BOM step
-                                # we sum up all quantities in a single flow. We assume all of them
-                                # have the same effectivity.
-                                fl[
-                                    (
-                                        j["product_id"][0],
-                                        (
-                                            j["operation_id"][0]
-                                            if j["operation_id"]
-                                            else None
-                                        ),
-                                    )
-                                ]["qty"] += qty
-                            else:
-                                j["qty"] = qty
-                                fl[
-                                    (
-                                        j["product_id"][0],
-                                        (
-                                            j["operation_id"][0]
-                                            if j["operation_id"]
-                                            else None
-                                        ),
-                                    )
-                                ] = j
-
-                        steplist = mrp_routing_workcenters[i["id"]]
-                        counter = 0
-                        for step in steplist:
-                            counter = counter + 1
-                            suboperation = step["name"]
-                            workcenter_qty = max(step["workcenter_quantity"] or 0, 1)
-                            name = "%s - %s - %s" % (
-                                operation,
-                                suboperation,
-                                step["id"],
-                            )
-                            if self.has_length_limits and len(name) > 300:
-                                suffix = " - %s - %s" % (
-                                    suboperation,
-                                    step["id"],
-                                )
-                                name = "%s%s" % (
-                                    operation[: 300 - len(suffix)],
-                                    suffix,
-                                )
-                            if (
-                                not step["workcenter_id"]
-                                or step["workcenter_id"][0] not in self.map_workcenters
-                            ):
-                                continue
-
-                            # prepare the secondary workcenter xml string upfront
-                            secondary_workcenter_str = ""
-                            for sw_id in step["secondary_workcenter"]:
-                                secondary_workcenter = mrp_secondary_workcenter[sw_id]
                                 if (
-                                    secondary_workcenter["workcenter_id"][0]
-                                    not in self.map_workcenters
+                                    step == steplist[-1]
+                                    and i["scrap_rate"]
+                                    and 0.0 < i["scrap_rate"] < 1.0
                                 ):
-                                    continue
-                                secondary_workcenter_str += (
-                                    '<load quantity="%f" search=%s><resource name=%s/>%s</load>'
-                                    % (
+                                    # A producing flow if we have a scrap rate
+                                    yield "<flows>\n"
+                                    yield '<flow xsi:type="flow_end" quantity="%f"><item name=%s/></flow>\n' % (
+                                        1 - i["scrap_rate"],
+                                        quoteattr(product_buf["name"]),
+                                    )
+                                    first_flow = False
+
+                                for j in fl.values():
+                                    if j["qty"] > 0 and (
                                         (
-                                            1
-                                            if not secondary_workcenter["duration"]
-                                            or step["time_cycle"] == 0
-                                            else secondary_workcenter["duration"]
-                                            / step["time_cycle"]
-                                        ),
-                                        quoteattr(secondary_workcenter["search_mode"]),
-                                        quoteattr(
-                                            self.map_workcenters[
-                                                secondary_workcenter["workcenter_id"][0]
-                                            ]["name"]
-                                        ),
-                                        (
-                                            (
-                                                "<skill name=%s/>"
-                                                % quoteattr(
-                                                    secondary_workcenter["skill"][1]
-                                                )
-                                            )
-                                            if secondary_workcenter["skill"]
-                                            else ""
-                                        ),
-                                    )
-                                )
-
-                            # Pick up the post operation time from the operation or the work center
-                            post_operation_time = step.get("post_operation_time", None)
-                            if not post_operation_time:
-                                post_operation_time = self.map_workcenters[
-                                    step["workcenter_id"][0]
-                                ].get("post_operation_time", 0)
-
-                            yield "<suboperation>" '<operation name=%s %spriority="%s" duration_per="%s" category=%s posttime="%s" xsi:type="operation_time_per">\n' "<location name=%s/>\n" '<loads><load quantity="%f" search=%s><resource name=%s/>%s</load>%s</loads>\n' % (
-                                quoteattr(name),
-                                (
-                                    ("description=%s " % quoteattr(i["code"]))
-                                    if i["code"]
-                                    else ""
-                                ),
-                                counter * 10,
-                                (
-                                    self.convert_float_time(
-                                        step["time_cycle"] / workcenter_qty / 1440.0
-                                    )
-                                    if step["time_cycle"] and step["time_cycle"] > 0
-                                    else "P0D"
-                                ),
-                                quoteattr(i["type"] or ""),
-                                (
-                                    self.convert_float_time(
-                                        post_operation_time, "hours"
-                                    )
-                                    if post_operation_time and post_operation_time > 0
-                                    else "P0D"
-                                ),
-                                quoteattr(location),
-                                workcenter_qty,
-                                quoteattr(step["search_mode"]),
-                                quoteattr(
-                                    self.map_workcenters[step["workcenter_id"][0]][
-                                        "name"
-                                    ]
-                                ),
-                                (
-                                    ("<skill name=%s/>" % quoteattr(step["skill"][1]))
-                                    if step["skill"]
-                                    else ""
-                                ),
-                                secondary_workcenter_str,
-                            )
-                            first_flow = True
-
-                            if (
-                                step == steplist[-1]
-                                and i["scrap_rate"]
-                                and 0.0 < i["scrap_rate"] < 1.0
-                            ):
-                                # A producing flow if we have a scrap rate
-                                yield "<flows>\n"
-                                yield '<flow xsi:type="flow_end" quantity="%f"><item name=%s/></flow>\n' % (
-                                    1 - i["scrap_rate"],
-                                    quoteattr(product_buf["name"]),
-                                )
-                                first_flow = False
-
-                            for j in fl.values():
-                                if j["qty"] > 0 and (
-                                    (
-                                        j["operation_id"]
-                                        and j["operation_id"][0] == step["id"]
-                                    )
-                                    or (not j["operation_id"] and step == steplist[0])
-                                ):
-                                    if first_flow:
-                                        first_flow = False
-                                        yield "<flows>\n"
-                                    yield '<flow xsi:type="flow_start" quantity="-%f"><item name=%s/></flow>\n' % (
-                                        j["qty"] / producedQty,
-                                        quoteattr(
-                                            self.product_product[j["product_id"][0]][
-                                                "name"
-                                            ]
-                                        ),
-                                    )
-                            if not first_flow:
-                                yield "</flows>\n"
-                            yield "</operation></suboperation>\n"
-                        yield "</suboperations>\n"
-                    yield "</operation>\n"
+                                            j["operation_id"]
+                                            and j["operation_id"][0] == step["id"]
+                                        )
+                                        or (
+                                            not j["operation_id"]
+                                            and step == steplist[0]
+                                        )
+                                    ):
+                                        if first_flow:
+                                            first_flow = False
+                                            yield "<flows>\n"
+                                        yield '<flow xsi:type="flow_start" quantity="-%f"><item name=%s/></flow>\n' % (
+                                            j["qty"] / producedQty,
+                                            quoteattr(
+                                                self.product_product[
+                                                    j["product_id"][0]
+                                                ]["name"]
+                                            ),
+                                        )
+                                if not first_flow:
+                                    yield "</flows>\n"
+                                yield "</operation></suboperation>\n"
+                            yield "</suboperations>\n"
+                        yield "</operation>\n"
         yield "</operations>\n"
 
     def export_salesorders(self):
@@ -3218,6 +3281,32 @@ class exporter(object):
         mrp.production.date_planned -> operationplan.start
         '1' -> operationplan.status = "confirmed"
         """
+
+        def getReservedQuantity(move, production_id, target_uom, move_chain=None):
+            if move_chain is None:
+                move_chain = set()
+            if move.state == "cancel" or move.id in move_chain:
+                return 0.0
+            move_chain.add(move.id)
+
+            quantity = 0.0
+            for move_line in move.move_line_ids:
+                if move_line.state not in ("assigned", "partially_available"):
+                    continue
+                if (
+                    move_line.move_id.production_id
+                    and move_line.move_id.production_id.id != production_id
+                ):
+                    continue
+                quantity += move_line.product_uom_id._compute_quantity(
+                    move_line.quantity, target_uom
+                )
+
+            return quantity + sum(
+                getReservedQuantity(origin, production_id, target_uom, move_chain)
+                for origin in move.move_orig_ids
+            )
+
         now = datetime.now()
 
         yield "<!-- manufacturing orders in progress -->\n"
@@ -3266,7 +3355,7 @@ class exporter(object):
             else:
                 # No serialization on the product
                 qty = self.convert_qty_uom(
-                    i.qty_producing if i.qty_producing else i.product_qty,
+                    i.product_qty,
                     i.product_uom_id.id,
                     self.product_product[i.product_id.id]["template"],
                 )
@@ -3323,7 +3412,7 @@ class exporter(object):
                         continue
                     default_uom = mv.product_id.uom_id
                     qty_flow = mv.product_uom._compute_quantity(
-                        mv.product_uom_qty - mv.quantity, default_uom
+                        mv.product_uom_qty, default_uom
                     )
                     for l in mv.move_line_ids:
                         if l.state == "done":
@@ -3331,11 +3420,7 @@ class exporter(object):
                                 l.quantity, default_uom
                             )
                     if self.respect_reservations:
-                        for l in mv.move_line_ids | mv.move_orig_ids.move_line_ids:
-                            if l.state == "assigned" and l.move_id.picking_id:
-                                qty_flow -= l.product_uom_id._compute_quantity(
-                                    l.quantity, default_uom
-                                )
+                        qty_flow -= getReservedQuantity(mv, i.id, default_uom)
                     if qty_flow > 0:
                         operation_materials[consumed_item["name"]] = (
                             operation_materials.get(consumed_item["name"], 0)
@@ -3437,7 +3522,7 @@ class exporter(object):
                             continue
                         default_uom = mv.product_id.uom_id
                         qty_flow = mv.product_uom._compute_quantity(
-                            mv.product_uom_qty - mv.quantity, default_uom
+                            mv.product_uom_qty, default_uom
                         )
                         for l in mv.move_line_ids:
                             if l.state == "done":
@@ -3445,11 +3530,7 @@ class exporter(object):
                                     l.quantity, default_uom
                                 )
                         if self.respect_reservations:
-                            for l in mv.move_line_ids | mv.move_orig_ids.move_line_ids:
-                                if l.state == "assigned" and l.move_id.picking_id:
-                                    qty_flow -= l.product_uom_id._compute_quantity(
-                                        l.quantity, default_uom
-                                    )
+                            qty_flow -= getReservedQuantity(mv, i.id, default_uom)
                         if qty_flow > 0:
                             operation_materials[material["name"]] = (
                                 operation_materials.get(material["name"], 0)
